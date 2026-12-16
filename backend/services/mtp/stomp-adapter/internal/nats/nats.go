@@ -2,6 +2,7 @@ package nats
 
 import (
 	"log"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -10,7 +11,9 @@ import (
 )
 
 const (
-	STREAM_NAME = "stomp"
+	CORE_SUBJECT_PREFIX   = "device."
+	PUBLISH_ASYNC_TIMEOUT = 30 * time.Second
+	STREAM_NAME           = "stomp"
 )
 
 func StartNatsClient(c config.Nats) (
@@ -38,12 +41,20 @@ func StartNatsClient(c config.Nats) (
 	}
 	log.Printf("Successfully connected to NATS server %s", c.Url)
 
-	js, err := jetstream.New(nc)
+	// Sin tope de espera, un PublishAsync cuyo ack nunca llega se queda pendiente para siempre;
+	// al juntar el máximo (4000 por defecto) el cliente deja de publicar y todo falla con
+	// "stalled with too many outstanding async published messages".
+	js, err := jetstream.New(nc,
+		jetstream.WithPublishAsyncTimeout(PUBLISH_ASYNC_TIMEOUT),
+		jetstream.WithPublishAsyncErrHandler(func(_ jetstream.JetStream, msg *nats.Msg, err error) {
+			log.Printf("jetstream message to %s was not acked: %q", msg.Subject, err)
+		}),
+	)
 	if err != nil {
 		log.Fatalf("Failed to create JetStream client: %v", err)
 	}
 
-	return nc, publisher(js), subscriber(nc)
+	return nc, publisher(nc, js), subscriber(nc)
 }
 
 func subscriber(nc *nats.Conn) func(string, func(*nats.Msg)) error {
@@ -56,8 +67,18 @@ func subscriber(nc *nats.Conn) func(string, func(*nats.Msg)) error {
 	}
 }
 
-func publisher(js jetstream.JetStream) func(string, []byte) error {
+// Las respuestas USP (device.*) van por NATS core: el controller las espera con una
+// suscripción core y ningún stream captura device.>, así que con JetStream el ack nunca
+// llega y cada respuesta deja un publish pendiente. Lo demás (status, info) sí tiene stream.
+func publisher(nc *nats.Conn, js jetstream.JetStream) func(string, []byte) error {
 	return func(subject string, payload []byte) error {
+		if strings.HasPrefix(subject, CORE_SUBJECT_PREFIX) {
+			err := nc.Publish(subject, payload)
+			if err != nil {
+				log.Printf("error to send nats message: %q", err)
+			}
+			return err
+		}
 		_, err := js.PublishAsync(subject, payload)
 		if err != nil {
 			log.Printf("error to send jetstream message: %q", err)
