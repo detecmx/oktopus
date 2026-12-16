@@ -2,6 +2,7 @@ package nats
 
 import (
 	"log"
+	"net/url"
 	"strings"
 	"time"
 
@@ -31,7 +32,7 @@ func StartNatsClient(c config.Nats) (
 
 	opts := defineOptions(c)
 
-	log.Printf("Connecting to NATS server %s", c.Url)
+	log.Printf("Connecting to NATS server %s", redactedUrl(c.Url))
 
 	for {
 		nc, err = nats.Connect(c.Url, opts...)
@@ -41,7 +42,7 @@ func StartNatsClient(c config.Nats) (
 		}
 		break
 	}
-	log.Printf("Successfully connected to NATS server %s", c.Url)
+	log.Printf("Successfully connected to NATS server %s", redactedUrl(c.Url))
 
 	// Sin tope de espera, un PublishAsync cuyo ack nunca llega se queda pendiente para siempre;
 	// al juntar el máximo (4000 por defecto) el cliente deja de publicar y todo falla con
@@ -119,4 +120,13 @@ func defineOptions(c config.Nats) []nats.Option {
 	}
 
 	return opts
+}
+
+// URL de NATS para el log, con la contraseña oculta: la URL lleva usuario y contraseña
+func redactedUrl(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(URL de NATS inválida)"
+	}
+	return u.Redacted()
 }

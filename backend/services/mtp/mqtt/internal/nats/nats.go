@@ -3,6 +3,7 @@ package nats
 import (
 	"broker/internal/config"
 	"log"
+	"net/url"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -31,7 +32,7 @@ func StartNatsClient(c config.Nats) (jetstream.JetStream, *nats.Conn, jetstream.
 
 	opts := defineOptions(c)
 
-	log.Printf("Connecting to NATS server %s", c.Url)
+	log.Printf("Connecting to NATS server %s", redactedUrl(c.Url))
 
 	for {
 		nc, err = nats.Connect(c.Url, opts...)
@@ -41,7 +42,7 @@ func StartNatsClient(c config.Nats) (jetstream.JetStream, *nats.Conn, jetstream.
 		}
 		break
 	}
-	log.Printf("Successfully connected to NATS server %s", c.Url)
+	log.Printf("Successfully connected to NATS server %s", redactedUrl(c.Url))
 
 	js, err := jetstream.New(nc)
 	if err != nil {
@@ -81,4 +82,13 @@ func defineOptions(c config.Nats) []nats.Option {
 	}
 
 	return opts
+}
+
+// URL de NATS para el log, con la contraseña oculta: la URL lleva usuario y contraseña
+func redactedUrl(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(URL de NATS inválida)"
+	}
+	return u.Redacted()
 }
