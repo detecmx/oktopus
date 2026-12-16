@@ -25,9 +25,10 @@ func (h *Handler) HandleDeviceStatus(device, subject string, data []byte, ack fu
 func (h *Handler) deviceOffline(device string) {
 	log.Printf("Device %s is offline", device)
 
+	// Un error de Mongo aquí no debe tumbar el adapter (ver usp_handler/status.go)
 	err := h.db.UpdateStatus(device, db.Offline, db.CWMP)
 	if err != nil {
-		log.Fatal(err)
+		log.Printf("Failed to set device %s offline: %v", device, err)
 	}
 }
 

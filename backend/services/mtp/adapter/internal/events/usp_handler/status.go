@@ -47,7 +47,8 @@ func (h *Handler) deviceOnline(device, mtp string) {
 
 	tr369Message, err := proto.Marshal(&record)
 	if err != nil {
-		log.Fatalln("Failed to encode tr369 record:", err)
+		log.Printf("Failed to encode tr369 record for device %s: %v", device, err)
+		return
 	}
 
 	err = h.nc.Publish(mtp+"-adapter.usp.v1."+device+".info", tr369Message)
@@ -61,9 +62,11 @@ func (h *Handler) deviceOffline(device, mtp string) {
 
 	mtpLayer := getMtp(mtp)
 
+	// Un error de Mongo aquí no debe tumbar el adapter: con log.Fatal se caía todo el proceso y
+	// dejaba de atender el status y la info de todos los routers mientras se reiniciaba.
 	err := h.db.UpdateStatus(device, db.Offline, mtpLayer)
 	if err != nil {
-		log.Fatal(err)
+		log.Printf("Failed to set device %s offline: %v", device, err)
 	}
 }
 
