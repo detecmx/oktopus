@@ -9,9 +9,12 @@ import (
 
 	"github.com/leandrofars/oktopus/internal/entity"
 	local "github.com/leandrofars/oktopus/internal/nats"
+	"github.com/leandrofars/oktopus/internal/usp/usp_msg"
+	"github.com/leandrofars/oktopus/internal/usp/usp_record"
 	"github.com/leandrofars/oktopus/internal/utils"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"google.golang.org/protobuf/proto"
 )
 
 var errNatsMsgReceivedWithErrorData = errors.New("Nats message received with error data")
@@ -29,6 +32,11 @@ func NewBridge(js jetstream.JetStream, nc *nats.Conn) Bridge {
 	}
 }
 
+// Manda un mensaje USP al router y espera su respuesta en subSubj. Todas las respuestas del
+// router llegan a ese mismo subject, así que se toma solo la que trae el msg_id de la petición:
+// si dos peticiones al mismo router coinciden, cada una se queda con la suya. La suscripción se
+// cierra al terminar; si quedara abierta, cada respuesta posterior del router se copiaría en su
+// buffer y el controller crecería en memoria sin límite.
 func NatsUspInteraction(
 	subSubj, pubSubj string,
 	body []byte,
@@ -36,95 +44,68 @@ func NatsUspInteraction(
 	nc *nats.Conn,
 ) ([]byte, error) {
 
-	var answer []byte
-
 	log.Println("Sending usp message")
 	log.Println("subSubj: ", subSubj)
 	log.Println("pubSubj: ", pubSubj)
 
+	msgId := uspMsgId(body)
+
 	ch := make(chan *nats.Msg, 64)
-	done := make(chan error)
-	_, err := nc.ChanSubscribe(subSubj, ch)
+	sub, err := nc.ChanSubscribe(subSubj, ch)
 	if err != nil {
 		log.Println(err)
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write(utils.Marshall("Error to communicate with nats: " + err.Error()))
 		return []byte{}, err
 	}
+	defer sub.Unsubscribe()
 
-	go func() {
+	err = nc.Publish(pubSubj, body)
+	if err != nil {
+		log.Println(err)
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write(utils.Marshall("Error to communicate with nats: " + err.Error()))
+		return nil, err
+	}
+
+	timeout := time.NewTimer(local.NATS_REQUEST_TIMEOUT)
+	defer timeout.Stop()
+
+	for {
 		select {
 		case msg := <-ch:
+			if msgId != "" {
+				if respId := uspMsgId(msg.Data); respId != msgId {
+					log.Printf("Ignored usp response of another request (msg_id %q, waiting for %q)", respId, msgId)
+					continue
+				}
+			}
 			log.Println("Received an usp message response")
-			answer = msg.Data
-			done <- nil
-		case <-time.After(local.NATS_REQUEST_TIMEOUT):
+			return msg.Data, nil
+		case <-timeout.C:
 			log.Println("usp message response timeout")
 			w.WriteHeader(http.StatusGatewayTimeout)
 			w.Write(utils.Marshall("usp message response timeout"))
-			done <- errNatsRequestTimeout
+			return nil, errNatsRequestTimeout
 		}
-	}()
-
-	err = nc.Publish(pubSubj, body)
-	if err != nil {
-		log.Println(err)
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write(utils.Marshall("Error to communicate with nats: " + err.Error()))
-		return nil, err
 	}
-
-	err = <-done
-
-	return answer, err
 }
 
-func NatsCustomReq[T entity.DataType](
-	subSubj, pubSubj string,
-	body []byte,
-	w http.ResponseWriter,
-	nc *nats.Conn,
-) (interface{}, error) {
-
-	var answer T
-
-	ch := make(chan *nats.Msg, 64)
-	done := make(chan string)
-	_, err := nc.ChanSubscribe(subSubj, ch)
-	if err != nil {
-		log.Println(err)
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write(utils.Marshall("Error to communicate with nats: " + err.Error()))
-		return nil, err
+// msg_id de un record USP sin sesión; vacío si no se puede leer
+func uspMsgId(data []byte) string {
+	var record usp_record.Record
+	if err := proto.Unmarshal(data, &record); err != nil {
+		return ""
 	}
-
-	select {
-	case msg := <-ch:
-		log.Println("Received an api message response")
-		err = json.Unmarshal(msg.Data, &answer)
-		if err != nil {
-			log.Println(err)
-			w.WriteHeader(http.StatusInternalServerError)
-			w.Write(msg.Data)
-			return nil, err
-		}
-		done <- "done"
-	case <-time.After(local.NATS_REQUEST_TIMEOUT):
-		log.Println("Api message response timeout")
-		done <- "timeout"
+	payload := record.GetNoSessionContext().GetPayload()
+	if payload == nil {
+		return ""
 	}
-
-	err = nc.Publish(pubSubj, body)
-	if err != nil {
-		log.Println(err)
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write(utils.Marshall("Error to communicate with nats: " + err.Error()))
-		return nil, err
+	var msg usp_msg.Msg
+	if err := proto.Unmarshal(payload, &msg); err != nil {
+		return ""
 	}
-
-	<-done
-
-	return nil, nil
+	return msg.GetHeader().GetMsgId()
 }
 
 /*
